@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS AI Assistant",
+  "description": "A futuristic Iron Man-inspired digital operating system HUD assistant. Integrates voice control, secure file scanners, vision webcam cognition, and downloadable local Windows Python automation repositories.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
