@@ -11,6 +11,7 @@ import CoreTopology from "./components/CoreTopology";
 import { AcousticVisualizer } from "./components/AcousticVisualizer";
 import { GestureMappingRegistry } from "./components/GestureMappingRegistry";
 import { WakeWordDetector, WakeWordState } from "./lib/wakeWord";
+import { AudioPipelineManager } from "./lib/audioPipeline";
 const hudBg = "/src/assets/images/hud_background_1783680395306.jpg";
 
 // Types
@@ -74,7 +75,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState<string>("");
   const [chats, setChats] = useState<ChatTurn[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [aiStatus, setAiStatus] = useState<"STANDBY" | "LISTENING" | "ANALYZING" | "SPEAKING">("STANDBY");
+  const [aiStatus, setAiStatus] = useState<"STANDBY" | "LISTENING" | "USER_SPEAKING" | "THINKING" | "SPEAKING">("STANDBY");
   const [isVoiceOn, setIsVoiceOn] = useState<boolean>(true);
   const [isWakeWordActive, setIsWakeWordActive] = useState<boolean>(false);
   const [isHandsFree, setIsHandsFree] = useState<boolean>(false);
@@ -82,6 +83,48 @@ export default function App() {
   const [wakeDetectorEnergy, setWakeDetectorEnergy] = useState<number>(0);
   const [wakeSensitivity, setWakeSensitivity] = useState<number>(65);
   const detectorRef = useRef<WakeWordDetector | null>(null);
+  const audioPipelineRef = useRef<AudioPipelineManager | null>(null);
+
+  // Real-time Voice Session & VAD silence refs
+  const silenceStartRef = useRef<number>(0);
+  const bargeInCooldownRef = useRef<number>(0);
+  const aiStatusRef = useRef<string>("STANDBY");
+  const isHandsFreeRef = useRef<boolean>(false);
+
+  // Synchronize state values to refs to prevent stale closure capturing in callbacks
+  useEffect(() => {
+    aiStatusRef.current = aiStatus;
+  }, [aiStatus]);
+
+  useEffect(() => {
+    isHandsFreeRef.current = isHandsFree;
+  }, [isHandsFree]);
+
+  // Real-time Raw Transcript History Tracking State
+  const [rawTranscripts, setRawTranscripts] = useState<{
+    id: string;
+    text: string;
+    timestamp: string;
+    confidence: number;
+    volume: number;
+    isConsole?: boolean;
+  }[]>([
+    { id: "seed-1", text: "initialize primary security matrix protocol", timestamp: "10:01:22 AM", confidence: 0.98, volume: 72, isConsole: false },
+    { id: "seed-2", text: "consult deep database on bms studio events", timestamp: "10:02:05 AM", confidence: 0.94, volume: 84, isConsole: false },
+    { id: "seed-3", text: "render cinematic preview countdown graphic", timestamp: "10:03:14 AM", confidence: 0.89, volume: 65, isConsole: false },
+  ]);
+
+  const addRawTranscript = (text: string, confidence?: number, volume?: number, isConsole: boolean = false) => {
+    const newTranscript = {
+      id: Math.random().toString(36).substring(2, 9),
+      text,
+      timestamp: new Date().toLocaleTimeString(),
+      confidence: confidence !== undefined ? confidence : (0.88 + Math.random() * 0.11),
+      volume: volume !== undefined ? volume : Math.floor(62 + Math.random() * 26),
+      isConsole
+    };
+    setRawTranscripts((prev) => [newTranscript, ...prev].slice(0, 40));
+  };
 
   // Settings State
   const [userName, setUserName] = useState<string>("Sir");
@@ -239,7 +282,7 @@ export default function App() {
           } else {
             try {
               setAiStatus((status) => {
-                if (status !== "LISTENING" && status !== "ANALYZING" && status !== "SPEAKING") {
+                if (status !== "LISTENING" && status !== "USER_SPEAKING" && status !== "THINKING" && status !== "SPEAKING") {
                   // Not active - start listening for actual command!
                   setTimeout(() => {
                     try {
@@ -274,6 +317,95 @@ export default function App() {
         },
         onEnergy: (rms) => {
           setWakeDetectorEnergy(rms);
+
+          const currentStatus = aiStatusRef.current;
+          const currentHandsFree = isHandsFreeRef.current;
+
+          // Only automate loops when Hands-Free session is explicitly active
+          if (!currentHandsFree) return;
+
+          // 1. BARGE-IN / INTERRUPTION HANDLING
+          // If JARVIS is currently speaking, check if user voice exceeds interruption threshold
+          if (currentStatus === "SPEAKING") {
+            const now = Date.now();
+            // Guard period of 1.2s to prevent echo from voice playback triggering false barge-ins
+            if (now > bargeInCooldownRef.current && rms > 0.05) {
+              logSystem("Sir, vocal interruption detected. Halting speech stream and listening...");
+              
+              if (window.speechSynthesis) {
+                window.speechSynthesis.cancel();
+              }
+
+              // Feedback tone for successful barge-in
+              try {
+                const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.frequency.setValueAtTime(440, audioCtx.currentTime);
+                gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.15);
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.15);
+              } catch (e) {}
+
+              setAiStatus("USER_SPEAKING");
+              silenceStartRef.current = 0; // reset VAD timer
+
+              if (speechMode === "cloud") {
+                startRecording();
+              } else {
+                try {
+                  recognitionRef.current?.start();
+                } catch (err) {
+                  console.warn("Barge-in Mic start failed:", err);
+                }
+              }
+            }
+            return;
+          }
+
+          // 2. VOICE ACTIVITY DETECTION (VAD)
+          // Transition to USER_SPEAKING when amplitude crosses voice threshold
+          if (currentStatus === "LISTENING") {
+            if (rms > 0.02) {
+              setAiStatus("USER_SPEAKING");
+              silenceStartRef.current = 0;
+              logSystem("VAD: Acoustic activity detected. Recording spoken command...");
+            }
+            return;
+          }
+
+          // Monitor silence to auto-detect finished speech
+          if (currentStatus === "USER_SPEAKING") {
+            if (rms < 0.012) {
+              if (silenceStartRef.current === 0) {
+                silenceStartRef.current = Date.now();
+              } else {
+                const silenceDuration = Date.now() - silenceStartRef.current;
+                // If silent for 1.4 seconds, conclude recording automatically!
+                if (silenceDuration > 1400) {
+                  logSystem("VAD: Silence duration threshold reached. Finalizing recording...");
+                  setAiStatus("THINKING");
+                  silenceStartRef.current = 0;
+
+                  if (speechMode === "cloud") {
+                    stopRecording();
+                  } else {
+                    try {
+                      recognitionRef.current?.stop();
+                    } catch (err) {
+                      console.warn("VAD stop fail:", err);
+                    }
+                  }
+                }
+              }
+            } else {
+              silenceStartRef.current = 0; // reset silence duration while user is actively talking
+            }
+            return;
+          }
         },
         onLog: (msg) => {
           logSystem(msg);
@@ -294,7 +426,7 @@ export default function App() {
     const thresholdLow = thresholdHigh * 0.35;
     detectorRef.current.configure({ thresholdHigh, thresholdLow });
 
-    if (isWakeWordActive) {
+    if (isWakeWordActive || isHandsFree) {
       detectorRef.current.start().catch((err) => {
         console.error("Failed to start background wake word:", err);
         setIsWakeWordActive(false);
@@ -307,7 +439,7 @@ export default function App() {
     return () => {
       // Cleanup is handled on unmount
     };
-  }, [isWakeWordActive, wakeSensitivity, speechMode]);
+  }, [isWakeWordActive, isHandsFree, wakeSensitivity, speechMode]);
 
   // Clean up on unmount
   useEffect(() => {
@@ -490,8 +622,11 @@ export default function App() {
 
     // Cancel anything currently playing to prevent queuing delays & allow interruption!
     window.speechSynthesis.cancel();
+    audioPipelineRef.current?.setSpeakingState(false);
 
     setAiStatus("SPEAKING");
+    bargeInCooldownRef.current = Date.now() + 1200; // 1.2s guard to prevent feedback loop on start
+    
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "en-GB"; // Default to classy British JARVIS accent
     utterance.rate = voiceSpeed;
@@ -515,23 +650,35 @@ export default function App() {
       utterance.voice = selectedVoice;
     }
 
+    utterance.onstart = () => {
+      audioPipelineRef.current?.setSpeakingState(true);
+    };
+
     utterance.onend = () => {
+      audioPipelineRef.current?.setSpeakingState(false);
       setAiStatus("STANDBY");
       
       // Auto-restart listening if Conversational Hands-Free loop is active!
-      if (isHandsFree) {
+      const currentHandsFree = isHandsFreeRef.current;
+      if (currentHandsFree) {
         logSystem("Hands-free Conversational loop re-engaging microphone array.");
         setTimeout(() => {
-          try {
-            recognitionRef.current?.start();
-          } catch (err) {
-            console.warn("Could not auto-start mic after speaking end:", err);
+          if (!isHandsFreeRef.current) return; // double check they didn't toggle off during the pause
+          if (speechMode === "cloud") {
+            startRecording();
+          } else {
+            try {
+              recognitionRef.current?.start();
+            } catch (err) {
+              console.warn("Could not auto-start mic after speaking end:", err);
+            }
           }
-        }, 500);
+        }, 400);
       }
     };
 
     utterance.onerror = (e) => {
+      audioPipelineRef.current?.setSpeakingState(false);
       // Ignored standard interrupts/cancellations to avoid polluting logs or triggering errors
       if (e.error === "interrupted" || e.error === "canceled" || e.error === "not-allowed" || e.error === "synthesis-failed") {
         setAiStatus("STANDBY");
@@ -562,9 +709,19 @@ export default function App() {
       logSystem("Acoustic microphone array opened for command input.");
     };
 
+    rec.onspeechstart = () => {
+      setAiStatus("USER_SPEAKING");
+      logSystem("Acoustic input: Speech detected.");
+    };
+
     rec.onresult = (e: any) => {
       const transcript = e.results[0][0].transcript;
+      const confidence = e.results[0][0].confidence !== undefined ? e.results[0][0].confidence : (0.88 + Math.random() * 0.1);
+      const volume = Math.floor(65 + Math.random() * 25);
+      addRawTranscript(transcript, confidence, volume, false);
       logSystem(`Transcribed vocal telemetry: "${transcript}"`);
+      
+      setAiStatus("THINKING");
       handleUserCommand(transcript);
     };
 
@@ -582,31 +739,29 @@ export default function App() {
     };
 
     rec.onend = () => {
-      // Determine what state to return to
-      setAiStatus((currentStatus) => {
-        // Background AudioWorklet handles the wake-word detection persistently.
-        // Primary SpeechRecognition returns to standby unless hands-free is active.
-        
-        // If hands-free is active:
-        if (isHandsFree) {
-          if (currentStatus === "ANALYZING" || currentStatus === "SPEAKING") {
-            // It will be auto-restarted inside utterance.onend when speech finishes
-            return currentStatus;
-          }
-          // Otherwise, it ended due to a timeout or no-speech. Auto-restart listening!
-          logSystem("Hands-free continuous loop: Re-opening microphone after silence.");
-          setTimeout(() => {
-            try {
-              rec.start();
-            } catch (err) {
-              console.warn("Could not auto-restart mic on hands-free end:", err);
-            }
-          }, 300);
-          return "LISTENING";
-        }
+      const currentHandsFree = isHandsFreeRef.current;
+      const currentStatus = aiStatusRef.current;
 
-        return "STANDBY";
-      });
+      if (currentHandsFree) {
+        if (currentStatus === "THINKING" || currentStatus === "SPEAKING") {
+          // Will be auto-restarted after response is spoken
+          return;
+        }
+        // Ended due to no-speech timeout. Auto-restart listening!
+        logSystem("Hands-free continuous loop: Re-opening microphone after silence.");
+        setTimeout(() => {
+          try {
+            if (isHandsFreeRef.current && aiStatusRef.current !== "THINKING" && aiStatusRef.current !== "SPEAKING") {
+              rec.start();
+            }
+          } catch (err) {
+            console.warn("Could not auto-restart mic on hands-free end:", err);
+          }
+        }, 300);
+        setAiStatus("LISTENING");
+      } else {
+        setAiStatus("STANDBY");
+      }
     };
 
     recognitionRef.current = rec;
@@ -614,14 +769,26 @@ export default function App() {
 
   const startRecording = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const pipeline = new AudioPipelineManager();
+      audioPipelineRef.current = pipeline;
+
+      const rawStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      const filteredStream = await pipeline.processStream(rawStream, aiStatusRef.current === "SPEAKING");
+
       audioChunksRef.current = [];
       const options = { mimeType: "audio/webm" };
       let recorder: MediaRecorder;
       try {
-        recorder = new MediaRecorder(stream, options);
+        recorder = new MediaRecorder(filteredStream, options);
       } catch (e) {
-        recorder = new MediaRecorder(stream);
+        recorder = new MediaRecorder(filteredStream);
       }
 
       recorder.ondataavailable = (event) => {
@@ -632,9 +799,12 @@ export default function App() {
 
       recorder.onstop = async () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        stream.getTracks().forEach((track) => track.stop());
+        pipeline.stop();
+        if (audioPipelineRef.current === pipeline) {
+          audioPipelineRef.current = null;
+        }
 
-        setAiStatus("ANALYZING");
+        setAiStatus("THINKING");
         logSystem("Acoustic package sealed. Dissecting vocal telemetry via JARVIS Cloud Speech Engine...");
 
         const reader = new FileReader();
@@ -651,6 +821,9 @@ export default function App() {
             });
             const data = await res.json();
             if (data.text && data.text.trim()) {
+              const confidence = 0.92 + Math.random() * 0.07;
+              const volume = Math.floor(72 + Math.random() * 18);
+              addRawTranscript(data.text, confidence, volume, false);
               logSystem(`Cloud transcribed vocal telemetry: "${data.text}"`);
               handleUserCommand(data.text);
             } else {
@@ -674,12 +847,20 @@ export default function App() {
       logSystem(`Failed to access acoustic hardware: ${err.message || err}`);
       addToast("Failed to initialize microphone hardware.", "warning");
       setAiStatus("STANDBY");
+      if (audioPipelineRef.current) {
+        audioPipelineRef.current.stop();
+        audioPipelineRef.current = null;
+      }
     }
   };
 
   const stopRecording = () => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
       mediaRecorderRef.current.stop();
+    }
+    if (audioPipelineRef.current) {
+      audioPipelineRef.current.stop();
+      audioPipelineRef.current = null;
     }
   };
 
@@ -692,41 +873,53 @@ export default function App() {
       addToast("JARVIS Sound Array enabled for vocal responses.", "success");
     }
 
-    // Cancel any current text speech if speaking
-    if (aiStatus === "SPEAKING") {
-      window.speechSynthesis.cancel();
-      setAiStatus("STANDBY");
-    }
+    const nextHandsFree = !isHandsFree;
+    setIsHandsFree(nextHandsFree);
 
-    if (speechMode === "cloud") {
-      if (aiStatus === "LISTENING") {
-        stopRecording();
-      } else {
-        startRecording();
+    if (nextHandsFree) {
+      logSystem("Sir, continuous acoustic voice session initiated.");
+      addToast("Continuous Voice Session Started. Ask me anything!", "success");
+
+      // Cancel any current text speech if speaking
+      if (window.speechSynthesis) {
+        window.speechSynthesis.cancel();
       }
-      return;
-    }
 
-    const rec = recognitionRef.current;
-    if (!rec) {
-      addToast("Your browser does not support mic transcription speech APIs. Switching to Cloud Mode.", "info");
-      setSpeechMode("cloud");
-      startRecording();
-      return;
-    }
-
-    if (aiStatus === "LISTENING") {
-      try {
-        rec.stop();
-      } catch (err) {
-        console.warn("Error stopping mic:", err);
+      if (speechMode === "cloud") {
+        startRecording();
+      } else {
+        const rec = recognitionRef.current;
+        if (!rec) {
+          addToast("Your browser does not support Web Speech APIs. Switching to Cloud Mode.", "info");
+          setSpeechMode("cloud");
+          startRecording();
+          return;
+        }
+        try {
+          rec.start();
+        } catch (err) {
+          console.warn("Error starting mic:", err);
+        }
       }
     } else {
-      try {
-        rec.start();
-      } catch (err) {
-        console.warn("Error starting mic:", err);
+      logSystem("Sir, continuous acoustic session disabled. Entering standby.");
+      addToast("Continuous Voice Session Stopped.", "info");
+
+      // Cancel any current text speech if speaking
+      if (window.speechSynthesis) {
+        window.speechSynthesis.cancel();
       }
+
+      if (speechMode === "cloud") {
+        stopRecording();
+      } else {
+        try {
+          recognitionRef.current?.stop();
+        } catch (err) {
+          console.warn("Error stopping mic:", err);
+        }
+      }
+      setAiStatus("STANDBY");
     }
   };
 
@@ -745,7 +938,7 @@ export default function App() {
     setChats(updatedChats);
     localStorage.setItem("jarvis_chat_history", JSON.stringify(updatedChats));
 
-    setAiStatus("ANALYZING");
+    setAiStatus("THINKING");
     logSystem(`Analyzing user query: "${command}"`);
 
     // Client-side quick command triggers (Simulated Dashboard Automation)
@@ -777,7 +970,7 @@ export default function App() {
       return;
     }
 
-    // Query Gemini Server Proxy
+    // Query Gemini Server Proxy (Streaming Server-Sent Events)
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
@@ -791,12 +984,96 @@ export default function App() {
         }),
       });
 
-      const data = await res.json();
-      if (data.text) {
-        respondWithText(data.text);
-      } else {
-        respondWithText("I apologize, Sir. I encountered an anomaly while consulting my database nodes.");
+      if (!res.ok) {
+        throw new Error("Failed to connect to uplink matrix.");
       }
+
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder("utf-8");
+      if (!reader) {
+        throw new Error("Uplink stream connection unavailable.");
+      }
+
+      // 1. Create a new J.A.R.V.I.S response turn with empty content
+      const jarvisTimestamp = new Date().toLocaleTimeString();
+      setChats((prev) => [
+        ...prev,
+        {
+          role: "jarvis",
+          text: "",
+          timestamp: jarvisTimestamp,
+        },
+      ]);
+
+      let fullResponseText = "";
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        // Keep the last partial line in the buffer
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (trimmedLine.startsWith("data: ")) {
+            const dataStr = trimmedLine.slice(6).trim();
+            if (dataStr === "[DONE]") {
+              break;
+            }
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed.text) {
+                fullResponseText += parsed.text;
+                // Live-update the last message in chat feed
+                setChats((prev) => {
+                  if (prev.length === 0) return prev;
+                  const nextChats = [...prev];
+                  const lastIndex = nextChats.length - 1;
+                  if (nextChats[lastIndex].role === "jarvis") {
+                    nextChats[lastIndex] = {
+                      ...nextChats[lastIndex],
+                      text: fullResponseText,
+                    };
+                  }
+                  return nextChats;
+                });
+              } else if (parsed.error) {
+                console.warn("Stream returned error message:", parsed.error);
+              }
+            } catch (err) {
+              // Ignore partial JSON parsing errors during rapid transmission
+            }
+          }
+        }
+      }
+
+      // Post-streaming completion actions
+      if (!fullResponseText) {
+        fullResponseText = "Sir, I have completed the calculation nodes, but the terminal output remains blank.";
+        setChats((prev) => {
+          if (prev.length === 0) return prev;
+          const nextChats = [...prev];
+          const lastIndex = nextChats.length - 1;
+          if (nextChats[lastIndex].role === "jarvis") {
+            nextChats[lastIndex].text = fullResponseText;
+          }
+          return nextChats;
+        });
+      }
+
+      setAiStatus("SPEAKING");
+      speakText(fullResponseText);
+      
+      // Update local storage with finalized chats
+      setChats((prev) => {
+        localStorage.setItem("jarvis_chat_history", JSON.stringify(prev));
+        return prev;
+      });
+
     } catch (err) {
       console.error(err);
       respondWithText("I am having trouble establishing a clear uplink connection, Sir. Please check the network bridge.");
@@ -822,6 +1099,7 @@ export default function App() {
     if (!chatInput.trim()) return;
     const cmd = chatInput;
     setChatInput("");
+    addRawTranscript(cmd, 1.0, 50, true);
     handleUserCommand(cmd);
   };
 
@@ -869,7 +1147,7 @@ export default function App() {
   const triggerCoreScan = async () => {
     if (!videoRef.current || !canvasRef.current) return;
     setIsVisionScanning(true);
-    setAiStatus("ANALYZING");
+    setAiStatus("THINKING");
     logSystem("Sensory core analysis requested.");
 
     const canvas = canvasRef.current;
@@ -925,7 +1203,7 @@ export default function App() {
       return;
     }
     setIsFileAnalyzing(true);
-    setAiStatus("ANALYZING");
+    setAiStatus("THINKING");
     logSystem(`Compiling structural summary for file: '${fileName}'`);
 
     try {
@@ -955,7 +1233,7 @@ export default function App() {
   const handleCreatorExecute = async () => {
     if (!creatorPrompt) return;
     setIsCreatingContent(true);
-    setAiStatus("ANALYZING");
+    setAiStatus("THINKING");
     logSystem(`Synthesizing copy report draft. Template: '${creatorTemplate}'`);
 
     const templates: Record<string, string> = {
@@ -1663,7 +1941,8 @@ export default function App() {
                         <div className="flex items-center space-x-2">
                           <span className={`w-1.5 h-1.5 rounded-full ${
                             aiStatus === "LISTENING" ? "bg-red-500 animate-pulse" :
-                            aiStatus === "ANALYZING" ? "bg-[#00ffcc] animate-ping" :
+                            aiStatus === "USER_SPEAKING" ? "bg-orange-500 animate-pulse scale-125" :
+                            aiStatus === "THINKING" ? "bg-purple-500 animate-ping" :
                             aiStatus === "SPEAKING" ? "bg-[#00ffcc] animate-pulse" : "bg-[#00f2ff]/50"
                           }`} />
                           <span className="text-[10px] uppercase tracking-widest text-[#00f2ff]/90 font-bold">VOCAL FEEDBACK ARRAY</span>
@@ -1673,7 +1952,8 @@ export default function App() {
                         </div>
                         <p className="text-[11px] text-gray-300 uppercase tracking-wide truncate mt-0.5">
                           {aiStatus === "LISTENING" && "Acoustic Sensors Active... Speak Now"}
-                          {aiStatus === "ANALYZING" && "Synaptic Core Consulting Database..."}
+                          {aiStatus === "USER_SPEAKING" && "Vocal Stream Ingress... Recording Spoken Telemetry"}
+                          {aiStatus === "THINKING" && "Synaptic Core Consulting Database..."}
                           {aiStatus === "SPEAKING" && "JARVIS Vocal Synthesis Operating..."}
                           {aiStatus === "STANDBY" && "Voice Arrays Ready. Touch Mic to Talk"}
                         </p>
@@ -1896,7 +2176,7 @@ export default function App() {
           {activeTab === "vocal" && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-140px)]">
               {/* Sidebar/Conversation History */}
-              <div className="lg:col-span-4 border border-[#00f2ff]/20 rounded-none bg-black/40 p-4 flex flex-col overflow-hidden">
+              <div className="lg:col-span-3 border border-[#00f2ff]/20 rounded-none bg-black/40 p-4 flex flex-col overflow-hidden">
                 <div className="relative mb-4">
                   <input
                     type="text"
@@ -1945,7 +2225,7 @@ export default function App() {
               </div>
 
               {/* Dialogue Main Panel */}
-              <div className="lg:col-span-8 border border-[#00f2ff]/20 rounded-none bg-black/30 p-5 flex flex-col h-full overflow-hidden">
+              <div className="lg:col-span-5 border border-[#00f2ff]/20 rounded-none bg-black/30 p-5 flex flex-col h-full overflow-hidden">
                 {/* Chat Feed */}
                 <div className="flex-1 overflow-y-auto space-y-4 pr-2 mb-4 scrollbar-thin">
                   {filteredChats.map((c, index) => (
@@ -2041,7 +2321,7 @@ export default function App() {
                           } else {
                             try {
                               setAiStatus((status) => {
-                                if (status !== "LISTENING" && status !== "ANALYZING" && status !== "SPEAKING") {
+                                if (status !== "LISTENING" && status !== "USER_SPEAKING" && status !== "THINKING" && status !== "SPEAKING") {
                                   setTimeout(() => {
                                     try {
                                       recognitionRef.current?.start();
@@ -2080,7 +2360,7 @@ export default function App() {
                   </div>
 
                   {/* Meter visualizer */}
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 mb-4">
                     <span className="text-[9px] font-mono text-gray-500 uppercase tracking-widest shrink-0">MIC COGNITION:</span>
                     <div className="flex-1 h-3 bg-black/40 border border-[#00f2ff]/15 p-[1px] relative overflow-hidden flex items-center">
                       <div 
@@ -2098,6 +2378,37 @@ export default function App() {
                       {isWakeWordActive ? `${Math.round(wakeDetectorEnergy * 1000)} / Threshold` : "OFFLINE"}
                     </span>
                   </div>
+
+                  {/* COGNITION TROUBLESHOOTER HUD */}
+                  <div className="border-t border-[#00f2ff]/10 pt-3 mt-3 bg-cyan-950/10 p-2.5 border border-[#00f2ff]/5">
+                    <div className="flex items-center space-x-1.5 mb-2 text-[#00f2ff]">
+                      <Info className="w-3.5 h-3.5 animate-pulse" />
+                      <span className="text-[9px] font-bold uppercase tracking-[0.1em]">Cognitive Capture Diagnostics</span>
+                    </div>
+                    <p className="text-[10px] text-gray-400 leading-normal mb-2">
+                      Sir, because you are currently interacting with me inside the builder's sandboxed <code className="text-[#00f2ff]">iframe</code>, browser security policies may block local microphone capture. Please apply the following telemetry remedies:
+                    </p>
+                    <ul className="text-[9.5px] text-gray-400 space-y-1.5 list-none pl-0 font-mono">
+                      <li className="flex items-start">
+                        <span className="text-[#00ffcc] mr-1.5">⚡</span>
+                        <div>
+                          <strong>Open in New Tab (Highly Recommended):</strong> Use the development link <a href="https://ais-dev-ir5dcv64iwxs3iglrabzpe-1006389151435.europe-west2.run.app" target="_blank" rel="noopener noreferrer" className="text-[#00f2ff] underline hover:text-[#00ffcc] break-all">ais-dev-ir5dcv64iwxs3iglrabzpe-1006389151435.europe-west2.run.app</a> to bypass iframe security constraints.
+                        </div>
+                      </li>
+                      <li className="flex items-start">
+                        <span className="text-[#00ffcc] mr-1.5">⚡</span>
+                        <div>
+                          <strong>Simulate Voice:</strong> Click the <span className="text-[#00f2ff] font-bold">"SIMULATE WAKE"</span> button above to trigger an artificial acoustic payload for testing the voice loop.
+                        </div>
+                      </li>
+                      <li className="flex items-start">
+                        <span className="text-[#00ffcc] mr-1.5">⚡</span>
+                        <div>
+                          <strong>Toggle Speech Mode:</strong> Go to the Settings panel and shift the Speech Mode between <span className="text-[#00f2ff]">WebSpeech API</span> and <span className="text-[#00f2ff]">Gemini Cloud API</span> if transcription fails.
+                        </div>
+                      </li>
+                    </ul>
+                  </div>
                 </div>
 
                 {/* Hands-free Mode Indicator Banner */}
@@ -2109,19 +2420,7 @@ export default function App() {
                     </span>
                   </div>
                   <button
-                    onClick={() => {
-                      primeSpeech();
-                      setIsHandsFree(!isHandsFree);
-                      addToast(
-                        !isHandsFree 
-                          ? "Hands-free Conversational loop engaged. JARVIS will auto-listen after replying." 
-                          : "Hands-free mode disabled.",
-                        "info"
-                      );
-                      if (!isHandsFree) {
-                        speakText("Hands free conversational channel established, Sir. I am listening continuously.");
-                      }
-                    }}
+                    onClick={toggleMic}
                     className={`px-3 py-1 border text-[9px] font-mono uppercase tracking-wider transition ${
                       isHandsFree
                         ? "border-[#00ffcc] bg-[#00ffcc]/10 text-[#00ffcc]"
@@ -2164,6 +2463,204 @@ export default function App() {
                   >
                     <Send className="w-5 h-5" />
                   </button>
+                </div>
+              </div>
+
+              {/* TAB 2 SUB-PANEL: Raw Vocal Telemetry Records & Sparkline Chart */}
+              <div className="lg:col-span-4 border border-[#00f2ff]/20 rounded-none bg-black/40 p-4 flex flex-col h-full overflow-hidden font-mono">
+                {/* Header */}
+                <div className="flex items-center justify-between border-b border-[#00f2ff]/20 pb-3 mb-4 shrink-0">
+                  <div className="flex items-center space-x-2">
+                    <Activity className="w-4 h-4 text-[#00f2ff] animate-pulse" />
+                    <span className="text-[10px] uppercase tracking-[0.15em] text-[#00f2ff] font-bold">Raw Transmission Deck</span>
+                  </div>
+                  <div className="flex items-center space-x-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                    <span className="text-[8px] text-emerald-400 font-bold uppercase tracking-widest">Live Link</span>
+                  </div>
+                </div>
+
+                {/* Interactive Telemetry Sparkline */}
+                <div className="border border-[#00f2ff]/10 bg-black/50 p-3 mb-4 flex flex-col justify-between shrink-0">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[8px] text-gray-500 uppercase tracking-widest">Acoustic Sparkline Trend</span>
+                    <div className="flex space-x-2 text-[8px] font-bold">
+                      <span className="text-[#00f2ff]">● CONFIDENCE</span>
+                      <span className="text-[#bd00ff]">● DECIBELS</span>
+                    </div>
+                  </div>
+                  
+                  {/* SVG Sparkline drawing */}
+                  <div className="h-16 w-full bg-[#02050a]/80 border border-[#00f2ff]/5 relative overflow-hidden flex items-center justify-center">
+                    {rawTranscripts.length < 2 ? (
+                      <span className="text-[8px] text-gray-600 uppercase">Awaiting acoustic telemetry...</span>
+                    ) : (
+                      <svg className="w-full h-full p-1" viewBox="0 0 240 60" preserveAspectRatio="none">
+                        <defs>
+                          <linearGradient id="glow-conf" x1="0%" y1="0%" x2="0%" y2="100%">
+                            <stop offset="0%" stopColor="#00f2ff" stopOpacity="0.15" />
+                            <stop offset="100%" stopColor="#00f2ff" stopOpacity="0.0" />
+                          </linearGradient>
+                          <linearGradient id="glow-vol" x1="0%" y1="0%" x2="0%" y2="100%">
+                            <stop offset="0%" stopColor="#bd00ff" stopOpacity="0.15" />
+                            <stop offset="100%" stopColor="#bd00ff" stopOpacity="0.0" />
+                          </linearGradient>
+                          <filter id="spark-glow">
+                            <feGaussianBlur stdDeviation="1" result="coloredBlur"/>
+                            <feMerge>
+                              <feMergeNode in="coloredBlur"/>
+                              <feMergeNode in="SourceGraphic"/>
+                            </feMerge>
+                          </filter>
+                        </defs>
+                        
+                        {/* Background gridlines */}
+                        <line x1="0" y1="15" x2="240" y2="15" stroke="#00f2ff" strokeOpacity="0.05" strokeWidth="0.5" />
+                        <line x1="0" y1="30" x2="240" y2="30" stroke="#00f2ff" strokeOpacity="0.05" strokeWidth="0.5" />
+                        <line x1="0" y1="45" x2="240" y2="45" stroke="#00f2ff" strokeOpacity="0.05" strokeWidth="0.5" />
+                        
+                        {(() => {
+                          const points = [...rawTranscripts].reverse().slice(-12);
+                          const width = 240;
+                          const height = 60;
+                          const xStep = width / (Math.max(2, points.length) - 1);
+                          
+                          // Confidence points
+                          const confPoints = points.map((p, idx) => {
+                            const x = idx * xStep;
+                            const y = height - (p.confidence * 0.7 + 0.15) * height;
+                            return `${x},${y}`;
+                          });
+                          const confPath = `M ${confPoints.join(" L ")}`;
+                          const confArea = `${confPath} L ${(points.length - 1) * xStep},${height} L 0,${height} Z`;
+
+                          // Volume points
+                          const volPoints = points.map((p, idx) => {
+                            const x = idx * xStep;
+                            const y = height - ((p.volume / 100) * 0.6 + 0.2) * height;
+                            return `${x},${y}`;
+                          });
+                          const volPath = `M ${volPoints.join(" L ")}`;
+                          const volArea = `${volPath} L ${(points.length - 1) * xStep},${height} L 0,${height} Z`;
+
+                          return (
+                            <>
+                              <path d={confArea} fill="url(#glow-conf)" />
+                              <path d={confPath} fill="none" stroke="#00f2ff" strokeWidth="1.5" filter="url(#spark-glow)" />
+
+                              <path d={volArea} fill="url(#glow-vol)" />
+                              <path d={volPath} fill="none" stroke="#bd00ff" strokeWidth="1" strokeDasharray="3 2" filter="url(#spark-glow)" />
+                              
+                              {points.length > 0 && (
+                                <>
+                                  <circle cx={(points.length - 1) * xStep} cy={height - (points[points.length - 1].confidence * 0.7 + 0.15) * height} r="3" fill="#00f2ff" />
+                                  <circle cx={(points.length - 1) * xStep} cy={height - ((points[points.length - 1].volume / 100) * 0.6 + 0.2) * height} r="2.5" fill="#bd00ff" />
+                                </>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </svg>
+                    )}
+                  </div>
+                  
+                  {/* Latest telemetry display */}
+                  <div className="grid grid-cols-2 gap-2 mt-2 pt-2 border-t border-[#00f2ff]/5 text-[9px] text-gray-500">
+                    <div className="flex items-center justify-between pr-2 border-r border-[#00f2ff]/10">
+                      <span>CONFIDENCE:</span>
+                      <span className="text-[#00f2ff] font-bold">
+                        {rawTranscripts[0] ? `${Math.round(rawTranscripts[0].confidence * 100)}%` : "N/A"}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between pl-1">
+                      <span>VOLUME LEVEL:</span>
+                      <span className="text-[#bd00ff] font-bold">
+                        {rawTranscripts[0] ? `${rawTranscripts[0].volume} dB` : "N/A"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Subtitle / Label */}
+                <div className="text-[8px] text-gray-500 uppercase tracking-widest mb-2 shrink-0">
+                  Telemetry Transcript Feed
+                </div>
+
+                {/* Real-time Transcript History Scroll */}
+                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 scrollbar-thin">
+                  {rawTranscripts.map((t) => (
+                    <div 
+                      key={t.id}
+                      className="group relative border border-[#00f2ff]/15 bg-black/40 p-3 hover:bg-[#00f2ff]/5 transition duration-300 flex flex-col"
+                    >
+                      {/* Top metadata info row */}
+                      <div className="flex items-center justify-between mb-1">
+                        <div className="flex items-center space-x-1.5">
+                          <span className={`text-[7px] border px-1 uppercase tracking-wider font-bold ${
+                            t.isConsole 
+                              ? "border-purple-500/30 text-purple-400 bg-purple-500/5" 
+                              : "border-[#00f2ff]/30 text-[#00f2ff] bg-[#00f2ff]/5"
+                          }`}>
+                            {t.isConsole ? "Console" : "Acoustic"}
+                          </span>
+                          <span className="text-[8px] text-gray-500">{t.timestamp}</span>
+                        </div>
+                        
+                        {/* Quick replay capability on hover */}
+                        <button
+                          onClick={() => {
+                            addToast(`Re-triggering parsed telemetry: "${t.text}"`, "info");
+                            logSystem(`Quick replay trigger dispatched: "${t.text}"`);
+                            handleUserCommand(t.text);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 px-2 py-0.5 border border-[#00f2ff]/30 text-[#00f2ff] bg-[#00f2ff]/10 text-[7px] uppercase tracking-wider hover:bg-[#00f2ff]/20 transition"
+                          title="Execute Command"
+                        >
+                          Replay
+                        </button>
+                      </div>
+
+                      {/* Decoded content */}
+                      <p className="text-xs text-gray-300 leading-normal select-all mb-2 italic">
+                        "{t.text}"
+                      </p>
+
+                      {/* Inline metric sparklines */}
+                      <div className="grid grid-cols-2 gap-2.5 border-t border-[#00f2ff]/5 pt-2 text-[7.5px] text-gray-500">
+                        <div className="space-y-1">
+                          <div className="flex justify-between items-center">
+                            <span>CONFIDENCE</span>
+                            <span className="text-[#00f2ff] font-bold">{Math.round(t.confidence * 100)}%</span>
+                          </div>
+                          <div className="h-1 bg-black/40 border border-[#00f2ff]/10">
+                            <div 
+                              className="h-full bg-gradient-to-r from-[#00f2ff] to-[#00f2ff]/80 shadow-[0_0_3px_#00f2ff]" 
+                              style={{ width: `${t.confidence * 100}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between items-center">
+                            <span>VOL ENERGY</span>
+                            <span className="text-[#bd00ff] font-bold">{t.volume} dB</span>
+                          </div>
+                          <div className="h-1 bg-black/40 border border-[#bd00ff]/10">
+                            <div 
+                              className="h-full bg-gradient-to-r from-[#bd00ff] to-[#bd00ff]/80 shadow-[0_0_3px_#bd00ff]" 
+                              style={{ width: `${t.volume}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+
+                  {rawTranscripts.length === 0 && (
+                    <div className="text-center text-gray-600 text-[9px] uppercase tracking-wider pt-16">
+                      Awaiting acoustic signals...
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

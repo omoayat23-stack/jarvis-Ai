@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Sparkles, Activity, Layers, Disc } from "lucide-react";
 
 interface AcousticVisualizerProps {
-  aiStatus: "STANDBY" | "LISTENING" | "ANALYZING" | "SPEAKING";
+  aiStatus: "STANDBY" | "LISTENING" | "USER_SPEAKING" | "THINKING" | "SPEAKING";
 }
 
 type VisualizerMode = "BARS" | "WAVEFORM" | "CIRCULAR";
@@ -19,7 +19,7 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
 
   // Active micro-microphone pipeline setup
   useEffect(() => {
-    if (aiStatus === "LISTENING") {
+    if (aiStatus === "LISTENING" || aiStatus === "USER_SPEAKING") {
       setupRealAudio();
     } else {
       cleanupRealAudio();
@@ -108,15 +108,26 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
       const bufferLength = analyserRef.current ? analyserRef.current.frequencyBinCount : 128;
       const dataArray = new Uint8Array(bufferLength);
 
-      if (analyserRef.current && aiStatus === "LISTENING") {
+      if (analyserRef.current && (aiStatus === "LISTENING" || aiStatus === "USER_SPEAKING")) {
         analyserRef.current.getByteFrequencyData(dataArray);
       } else {
         // Fallbacks with physical motion modeling
         if (aiStatus === "LISTENING") {
-          // Mic active but no permission - generate high-sensitivity radar fluctuations
+          // Mic active but no speech yet - generate low-frequency, calm radar fluctuations
           for (let i = 0; i < bufferLength; i++) {
-            const noise = Math.sin(i * 0.15 + idlePhase * 3) * Math.cos(i * 0.05 + idlePhase * 1.5);
-            dataArray[i] = Math.max(0, (0.45 + noise * 0.35) * 200 + Math.random() * 20);
+            const noise = Math.sin(i * 0.08 + idlePhase * 1.5) * Math.cos(i * 0.04 + idlePhase * 0.8);
+            dataArray[i] = Math.max(10, (0.2 + noise * 0.1) * 255 + Math.random() * 5);
+          }
+        } else if (aiStatus === "USER_SPEAKING") {
+          // Active user speaking simulation - dynamic, high-amplitude formants and jittery speech spikes
+          speechPhase += 0.15;
+          const voiceIntensity = 0.5 + 0.5 * Math.abs(Math.sin(speechPhase * 0.8) * Math.cos(speechPhase * 0.35));
+          for (let i = 0; i < bufferLength; i++) {
+            const formant1 = Math.exp(-Math.pow(i - 15, 2) / 60);
+            const formant2 = Math.exp(-Math.pow(i - 40, 2) / 100);
+            const formant3 = Math.exp(-Math.pow(i - 80, 2) / 120);
+            const baseWave = Math.sin(i * 0.25 + speechPhase * 5) * 0.6 + 0.4;
+            dataArray[i] = Math.min(255, (formant1 * 0.9 + formant2 * 0.7 + formant3 * 0.4 + baseWave * 0.3) * voiceIntensity * 240 + Math.random() * 35);
           }
         } else if (aiStatus === "SPEAKING") {
           // JARVIS speaking simulation - rapid voice cadences and pauses
@@ -135,7 +146,7 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
               dataArray[i] = Math.min(255, (formant1 * 0.8 + formant2 * 0.5 + baseWave * 0.2) * voiceIntensity * 230 + Math.random() * 25);
             }
           }
-        } else if (aiStatus === "ANALYZING") {
+        } else if (aiStatus === "THINKING") {
           // AI Synaptic Thinking - lightning sweeps, scanning waves
           synapticSeed += 0.12;
           const sweepX = (Math.sin(synapticSeed * 0.5) + 1) / 2 * bufferLength;
@@ -208,10 +219,13 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
       if (aiStatus === "LISTENING") {
         mainColor = "rgba(239, 68, 68, 0.9)";
         glowColor = "rgba(239, 68, 68, 0.35)";
+      } else if (aiStatus === "USER_SPEAKING") {
+        mainColor = "rgba(249, 115, 22, 0.95)";
+        glowColor = "rgba(249, 115, 22, 0.4)";
       } else if (aiStatus === "SPEAKING") {
         mainColor = "rgba(0, 255, 204, 0.9)";
         glowColor = "rgba(0, 255, 204, 0.35)";
-      } else if (aiStatus === "ANALYZING") {
+      } else if (aiStatus === "THINKING") {
         mainColor = "rgba(168, 85, 247, 0.85)";
         glowColor = "rgba(168, 85, 247, 0.3)";
       }
@@ -252,8 +266,9 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
     // Choose neon themes based on system status
     let themeColor = "#00f2ff";
     if (aiStatus === "LISTENING") themeColor = "#ef4444";
+    else if (aiStatus === "USER_SPEAKING") themeColor = "#f97316";
     else if (aiStatus === "SPEAKING") themeColor = "#00ffcc";
-    else if (aiStatus === "ANALYZING") themeColor = "#a855f7";
+    else if (aiStatus === "THINKING") themeColor = "#a855f7";
 
     // Draw secondary background guide wave
     ctx.beginPath();
@@ -306,8 +321,9 @@ export const AcousticVisualizer: React.FC<AcousticVisualizerProps> = ({ aiStatus
 
     let themeColor = "#00f2ff";
     if (aiStatus === "LISTENING") themeColor = "#ef4444";
+    else if (aiStatus === "USER_SPEAKING") themeColor = "#f97316";
     else if (aiStatus === "SPEAKING") themeColor = "#00ffcc";
-    else if (aiStatus === "ANALYZING") themeColor = "#a855f7";
+    else if (aiStatus === "THINKING") themeColor = "#a855f7";
 
     // Radial background radar circles
     ctx.strokeStyle = `${themeColor}12`;
